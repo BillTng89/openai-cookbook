@@ -1,84 +1,57 @@
-import { WebSocketServer } from 'ws';
-import { RealtimeClient } from '@openai/realtime-api-beta';
+import { WebSocket, WebSocketServer } from 'ws';
+
+const localOrigins = new Set(['http://localhost:3000', 'http://127.0.0.1:3000']);
+const maxQueuedMessages = 64;
 
 export class RealtimeRelay {
-  constructor(apiKey) {
+  constructor(apiKey, model) {
     this.apiKey = apiKey;
-    this.sockets = new WeakMap();
-    this.wss = null;
+    this.model = model;
   }
 
   listen(port) {
-    this.wss = new WebSocketServer({ port });
-    this.wss.on('connection', this.connectionHandler.bind(this));
-    this.log(`Listening on ws://localhost:${port}`);
+    const server = new WebSocketServer({ host: '127.0.0.1', port, maxPayload: 1024 * 1024 });
+    server.on('connection', (browser, request) => this.connect(browser, request));
+    console.log('[RealtimeRelay] Listening on ws://127.0.0.1:' + port);
   }
 
-  async connectionHandler(ws, req) {
-    if (!req.url) {
-      this.log('No URL provided, closing connection.');
-      ws.close();
+  connect(browser, request) {
+    if (request.url !== '/' || !localOrigins.has(request.headers.origin)) {
+      browser.close(1008, 'Connect from the local speaker app');
       return;
     }
 
-    const url = new URL(req.url, `http://${req.headers.host}`);
-    const pathname = url.pathname;
-
-    if (pathname !== '/') {
-      this.log(`Invalid pathname: "${pathname}"`);
-      ws.close();
-      return;
-    }
-
-    // Instantiate new client
-    this.log(`Connecting with key "${this.apiKey.slice(0, 3)}..."`);
-    const client = new RealtimeClient({ apiKey: this.apiKey });
-
-    // Relay: OpenAI Realtime API Event -> Browser Event
-    client.realtime.on('server.*', (event) => {
-      this.log(`Relaying "${event.type}" to Client`);
-      ws.send(JSON.stringify(event));
+    const url = new URL('wss://api.openai.com/v1/realtime');
+    url.searchParams.set('model', this.model);
+    const upstream = new WebSocket(url, {
+      headers: { Authorization: 'Bearer ' + this.apiKey },
+      handshakeTimeout: 10_000,
+      maxPayload: 8 * 1024 * 1024,
     });
-    client.realtime.on('close', () => ws.close());
 
-    // Relay: Browser Event -> OpenAI Realtime API Event
-    // We need to queue data waiting for the OpenAI connection
-    const messageQueue = [];
-    const messageHandler = (data) => {
-      try {
-        const event = JSON.parse(data);
-        this.log(`Relaying "${event.type}" to OpenAI`);
-        client.realtime.send(event.type, event);
-      } catch (e) {
-        console.error(e.message);
-        this.log(`Error parsing event from client: ${data}`);
-      }
-    };
-    ws.on('message', (data) => {
-      if (!client.isConnected()) {
-        messageQueue.push(data);
+    const queued = [];
+    browser.on('message', (data, isBinary) => {
+      if (isBinary) {
+        browser.close(1003, 'Expected a Realtime text event');
+      } else if (upstream.readyState === WebSocket.OPEN) {
+        upstream.send(data, { binary: false });
+      } else if (upstream.readyState === WebSocket.CONNECTING && queued.length < maxQueuedMessages) {
+        queued.push(data);
       } else {
-        messageHandler(data);
+        browser.close(1011, 'Realtime upstream is not ready');
       }
     });
-    ws.on('close', () => client.disconnect());
+    upstream.on('open', () => {
+      for (const data of queued) upstream.send(data, { binary: false });
+      queued.length = 0;
+    });
+    upstream.on('message', (data) => {
+      if (browser.readyState === WebSocket.OPEN) browser.send(data, { binary: false });
+    });
 
-    // Connect to OpenAI Realtime API
-    try {
-      this.log(`Connecting to OpenAI...`);
-      await client.connect();
-    } catch (e) {
-      this.log(`Error connecting to OpenAI: ${e.message}`);
-      ws.close();
-      return;
-    }
-    this.log(`Connected to OpenAI successfully!`);
-    while (messageQueue.length) {
-      messageHandler(messageQueue.shift());
-    }
-  }
-
-  log(...args) {
-    console.log(`[RealtimeRelay]`, ...args);
+    browser.on('close', () => upstream.close());
+    browser.on('error', () => upstream.close());
+    upstream.on('close', () => browser.close());
+    upstream.on('error', () => browser.close(1011, 'Realtime upstream failed'));
   }
 }
