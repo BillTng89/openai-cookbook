@@ -47,7 +47,7 @@ def generate_embeddings(text):
         )
 
 
-@app.route(route="vector_similarity_search", auth_level=func.AuthLevel.ANONYMOUS)
+@app.route(route="vector_similarity_search", methods=["POST"], auth_level=func.AuthLevel.FUNCTION)
 def vector_similarity_search(req: func.HttpRequest) -> func.HttpResponse:
     logging.info("Received request for vector similarity search.")
     try:
@@ -61,27 +61,27 @@ def vector_similarity_search(req: func.HttpRequest) -> func.HttpResponse:
             status_code=400
         )
 
-    # Extract parameters from the request body
-    search_service_endpoint = req_body.get('search_service_endpoint')
-    index_name = req_body.get('index_name')
+    # Only the deployment configuration controls where the search credential is sent.
+    search_service_endpoint = os.getenv("SEARCH_SERVICE_ENDPOINT")
+    index_name = os.getenv("SEARCH_INDEX_NAME")
+    search_service_api_key = os.getenv("SEARCH_SERVICE_API_KEY")
+    if not (search_service_endpoint and index_name and search_service_api_key):
+        logging.error("Azure AI Search settings are missing.")
+        return func.HttpResponse("Search is not configured.", status_code=500)
+
+    if not isinstance(req_body, dict):
+        return func.HttpResponse("Expected a JSON object.", status_code=400)
     query = req_body.get('query')
     k_nearest_neighbors = req_body.get('k_nearest_neighbors')
     search_column = req_body.get('search_column')
     use_hybrid_query = req_body.get('use_hybrid_query')
     
-    logging.info(f"Parsed request parameters: search_service_endpoint={search_service_endpoint}, index_name={index_name}, query={query}, k_nearest_neighbors={k_nearest_neighbors}, search_column={search_column}, use_hybrid_query={use_hybrid_query}")
+    if not isinstance(query, str) or not query.strip():
+        return func.HttpResponse("Please provide a search query.", status_code=400)
 
-    # Generate embeddings for the query
     embeddings = generate_embeddings(query)
-    logging.info(f"Generated embeddings: {embeddings}")
-
-    # Check for required parameters
-    if not (search_service_endpoint and index_name and query):
-        logging.error("Missing required parameters in request body.")
-        return func.HttpResponse(
-            "Please provide search_service_endpoint, index_name, and query in the request body.",
-            status_code=400
-        )
+    if isinstance(embeddings, func.HttpResponse):
+        return embeddings
     try:
         # Create a vectorized query
         vector_query = VectorizedQuery(vector=embeddings, k_nearest_neighbors=float(k_nearest_neighbors), fields=search_column)
@@ -98,12 +98,12 @@ def vector_similarity_search(req: func.HttpRequest) -> func.HttpResponse:
         search_client = SearchClient(
             endpoint=search_service_endpoint,
             index_name=index_name,
-            credential=AzureKeyCredential(os.getenv("SEARCH_SERVICE_API_KEY"))
+            credential=AzureKeyCredential(search_service_api_key)
         )
         logging.info("Search client created successfully.")
         
         # Initialize the index client and get the index schema
-        index_client = SearchIndexClient(endpoint=search_service_endpoint, credential=AzureKeyCredential(os.getenv("SEARCH_SERVICE_API_KEY"))) 
+        index_client = SearchIndexClient(endpoint=search_service_endpoint, credential=AzureKeyCredential(search_service_api_key))
         index_schema = index_client.get_index(index_name)
         for field in index_schema.fields:
             logging.info(f"Field: {field.name}, Type: {field.type}")

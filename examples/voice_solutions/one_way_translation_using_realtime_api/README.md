@@ -17,11 +17,11 @@ This project demonstrates how to use the [OpenAI Realtime API](https://platform.
    git clone <repository-url>
    ```
 
-3. **Set your API key:**
+3. **Set the relay server's API key:**
 
-   - Create a `.env` file at the root of the project and add the following line:
+   - Create a `.env` file at the root of the project and add the following line. If a build containing a real browser API key was shared, revoke that key and generate a new one.
      ```bash
-     REACT_APP_OPENAI_API_KEY=<your_api_key>
+     OPENAI_API_KEY=<your_api_key>
      ```
 
 4. **Install dependencies:**
@@ -42,7 +42,15 @@ This project demonstrates how to use the [OpenAI Realtime API](https://platform.
    - [http://localhost:3000/speaker](http://localhost:3000/speaker)
    - [http://localhost:3000/listener](http://localhost:3000/listener)
 
-6. **Start the Mirror Server:**
+6. **Start the Realtime relay:**
+
+   ```bash
+   npm run relay
+   ```
+
+   The speaker opens its Realtime connections through the local relay at `ws://127.0.0.1:8081`. The relay accepts only the local speaker app origin on port 3000 and keeps the standard key server-side. The relay and mirror server are intended for local use.
+
+7. **Start the Mirror Server:**
 
    In another terminal window, navigate to the project directory and run:
 

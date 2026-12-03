@@ -1,5 +1,5 @@
 import React, { useRef, useEffect, useState, useCallback } from 'react';
-import { RealtimeClient } from '@openai/realtime-api-beta';
+import { RealtimeSession } from '../lib/realtime-session';
 import { Button } from '../components/button/Button';
 import { Toggle } from '../components/toggle/Toggle';
 import { french_instructions, spanish_instructions, tagalog_instructions, english_instructions, mandarin_instructions } from '../utils/translation_prompts.js';
@@ -7,17 +7,7 @@ import { WavRecorder } from '../lib/wavtools/index.js';
 import './Styles.scss';
 import { io, Socket } from 'socket.io-client';
 
-export const OPENAI_API_KEY = process.env.REACT_APP_OPENAI_API_KEY;
-
-export const DEFAULT_REALTIME_MODEL = "gpt-4o-realtime-preview-2024-12-17";
-export const DEFAULT_REALTIME_VOICE = "coral";
-interface RealtimeEvent {
-  time: string;
-  source: 'client' | 'server';
-  event: any;
-  count?: number;
-}
-
+const REALTIME_RELAY_URL = process.env.REACT_APP_REALTIME_RELAY_URL || 'ws://127.0.0.1:8081';
 // Define language codes and their corresponding instructions
 const languageConfigs = [
   { code: 'fr', instructions: french_instructions },
@@ -38,13 +28,13 @@ const languageNames: Record<string, string> = {
 
 // SpeakerPage component handles real-time audio recording and streaming for multiple languages
 export function SpeakerPage() {
-  const [realtimeEvents, setRealtimeEvents] = useState<RealtimeEvent[]>([]);
   const [isConnected, setIsConnected] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [canPushToTalk, setCanPushToTalk] = useState(true);
   const [transcripts, setTranscripts] = useState<{ transcript: string; language: string }[]>([]);
   const [showTranscripts, setShowTranscripts] = useState<boolean>(false);
   const [isLoading, setIsLoading] = useState(false);
+  const [connectionError, setConnectionError] = useState(false);
 
   const wavRecorderRef = useRef<WavRecorder>(
     new WavRecorder({ sampleRate: 24000 })
@@ -52,66 +42,50 @@ export function SpeakerPage() {
 
   const socketRef = useRef<Socket | null>(null);
 
-  // Create a map of client references using the language codes
-  const clientRefs = useRef(
-    languageConfigs.reduce((acc, { code }) => {
-      acc[code] = new RealtimeClient({
-        apiKey: OPENAI_API_KEY,
-        dangerouslyAllowAPIKeyInBrowser: true,
-      });
-      return acc;
-    }, {} as Record<string, RealtimeClient>)
-  ).current;
+  const sessions = useRef<RealtimeSession[]>([]);
+  const closeSessions = useCallback(() => {
+    for (const session of sessions.current) session.disconnect();
+    sessions.current = [];
+  }, []);
 
-  // Update languageConfigs to include client references
-  const updatedLanguageConfigs = languageConfigs.map(config => ({
-    ...config,
-    clientRef: { current: clientRefs[config.code] }
-  }));
-
-  // Function to connect to the conversation and set up real-time clients
   const connectConversation = useCallback(async () => {
+    const recorder = wavRecorderRef.current;
+    setIsLoading(true);
+    setConnectionError(false);
     try {
-      setIsLoading(true);
-      const wavRecorder = wavRecorderRef.current;
-      await wavRecorder.begin();
-      await connectAndSetupClients();
+      await recorder.begin();
+      await Promise.all(languageConfigs.map(({ code, instructions }) => {
+        const session = new RealtimeSession(REALTIME_RELAY_URL);
+        sessions.current.push(session);
+        return session.connect(instructions, (event) => {
+          if (event.type === "response.output_audio.delta" && event.delta) {
+            const audio = Uint8Array.from(atob(event.delta), (byte) => byte.charCodeAt(0));
+            socketRef.current?.emit("mirrorAudio:" + code, audio.buffer);
+          }
+          if (event.type === "response.output_audio_transcript.done" && event.transcript) {
+            const transcript = event.transcript;
+            setTranscripts((previous) => [{ transcript, language: code }, ...previous]);
+          }
+        });
+      }));
+      setCanPushToTalk(true);
       setIsConnected(true);
     } catch (error) {
-      console.error('Error connecting to conversation:', error);
+      closeSessions();
+      setConnectionError(true);
+      if (recorder.getStatus() !== "ended") await recorder.end();
+      console.error("Could not connect to the local Realtime relay", error);
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [closeSessions]);
 
-  // Function to disconnect from the conversation and stop real-time clients
   const disconnectConversation = useCallback(async () => {
-    try {
-      setIsConnected(false);
-      setIsRecording(false);
-      const wavRecorder = wavRecorderRef.current;
-      await disconnectClients();
-      await wavRecorder.end();
-    } catch (error) {
-      console.error('Error disconnecting from conversation:', error);
-    }
-  }, []);
-
-  // Function to connect and set up all clients
-  const connectAndSetupClients = async () => {
-    for (const { clientRef } of updatedLanguageConfigs) {
-      const client = clientRef.current;
-      await client.realtime.connect({ model: DEFAULT_REALTIME_MODEL });
-      await client.updateSession({ voice: DEFAULT_REALTIME_VOICE });
-    }
-  };
-
-  // Function to disconnect all clients
-  const disconnectClients = async () => {
-    for (const { clientRef } of updatedLanguageConfigs) {
-      clientRef.current.disconnect();
-    }
-  };
+    setIsConnected(false);
+    setIsRecording(false);
+    closeSessions();
+    await wavRecorderRef.current.end();
+  }, [closeSessions]);
 
   const startRecording = async () => {
     setIsRecording(true);
@@ -119,9 +93,7 @@ export function SpeakerPage() {
 
     await wavRecorder.record((data) => {
       // Send mic PCM to all clients
-      updatedLanguageConfigs.forEach(({ clientRef }) => {
-        clientRef.current.appendInputAudio(data.mono);
-      });
+      for (const session of sessions.current) session.appendInputAudio(data.mono);
     });
   };
 
@@ -134,9 +106,7 @@ export function SpeakerPage() {
     }
 
     // Create response for all clients
-    updatedLanguageConfigs.forEach(({ clientRef }) => {
-      clientRef.current.createResponse();
-    });
+    for (const session of sessions.current) session.createResponse();
   };
 
   const changeTurnEndType = async (value: string) => {
@@ -145,20 +115,14 @@ export function SpeakerPage() {
     if (value === 'none') {
       // If 'none' is selected, pause the recorder and disable turn detection for all clients
       await wavRecorder.pause();
-      updatedLanguageConfigs.forEach(({ clientRef }) => {
-        clientRef.current.updateSession({ turn_detection: null });
-      });
+      for (const session of sessions.current) session.setVoiceActivityDetection(false);
       // Allow manual push-to-talk
       setCanPushToTalk(true);
     } else {
       // If 'server_vad' is selected, enable server-based voice activity detection for all clients
-      updatedLanguageConfigs.forEach(({ clientRef }) => {
-        clientRef.current.updateSession({ turn_detection: { type: 'server_vad' } });
-      });
+      for (const session of sessions.current) session.setVoiceActivityDetection(true);
       await wavRecorder.record((data) => {
-        updatedLanguageConfigs.forEach(({ clientRef }) => {
-          clientRef.current.appendInputAudio(data.mono);
-        });
+        for (const session of sessions.current) session.appendInputAudio(data.mono);
       });
       setCanPushToTalk(false);
     }
@@ -178,54 +142,17 @@ export function SpeakerPage() {
   }, []);
 
   useEffect(() => {
-    for (const { code, instructions, clientRef } of updatedLanguageConfigs) {
-      const client = clientRef.current;
-      client.updateSession({
-        instructions,
-        input_audio_transcription: { model: 'whisper-1' },
-      });
-
-      client.on('realtime.event', (ev: RealtimeEvent) => handleRealtimeEvent(ev, code));
-      client.on('error', (err: any) => console.error(`${code} client error:`, err));
-
-      client.on('conversation.updated', ({ delta }: any) => {
-        console.log(`${code} client.on conversation.updated`, delta);
-        if (delta?.audio && delta.audio.byteLength > 0) {
-          console.log(`Emitting audio for ${code}:`, delta.audio);
-          socketRef.current?.emit(`mirrorAudio:${code}`, delta.audio);
-        }
-      });
-    }
-
-    // Cleanup function to reset all clients when the component unmounts or dependencies change
+    const recorder = wavRecorderRef.current;
     return () => {
-      for (const { clientRef } of updatedLanguageConfigs) {
-        clientRef.current.reset();
-      }
+      closeSessions();
+      if (recorder.getStatus() !== "ended") void recorder.end();
     };
-  }, [french_instructions, spanish_instructions, tagalog_instructions, english_instructions, mandarin_instructions]);
-
-  const handleRealtimeEvent = (ev: RealtimeEvent, languageCode: string) => {
-    // Check if the event type is a completed audio transcript
-    if (ev.event.type == "response.audio_transcript.done") {
-      console.log(ev.event.transcript);
-      // Update the transcripts state by adding the new transcript with language code
-      setTranscripts((prev) => [{ transcript: ev.event.transcript, language: languageCode }, ...prev]);
-    }
-
-    setRealtimeEvents((prev) => {
-      const lastEvent = prev[prev.length - 1];
-      if (lastEvent?.event.type === ev.event.type) {
-        lastEvent.count = (lastEvent.count || 0) + 1;
-        return [...prev.slice(0, -1), lastEvent];
-      }
-      return [...prev, ev];
-    });
-  };
+  }, [closeSessions]);
 
   return (
     <div className="speaker-page">
       <h1>Speaker Page</h1>
+      {connectionError && <p role="alert">Could not connect. Check that the local Realtime relay is running.</p>}
       <div className="card">
         <div className="card-content">
           <p>Connect to send audio in French, Spanish, English, Mandarin, and Tagalog</p>

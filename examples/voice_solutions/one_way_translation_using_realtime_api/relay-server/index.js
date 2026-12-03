@@ -14,5 +14,6 @@ if (!OPENAI_API_KEY) {
 
 const PORT = parseInt(process.env.PORT) || 8081;
 
-const relay = new RealtimeRelay(OPENAI_API_KEY);
+const model = process.env.OPENAI_REALTIME_MODEL || "gpt-realtime-1.5";
+const relay = new RealtimeRelay(OPENAI_API_KEY, model);
 relay.listen(PORT);
